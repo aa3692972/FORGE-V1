@@ -1,0 +1,199 @@
+#!/usr/bin/env node
+/**
+ * FORGE Patch System 2.0 transaction runner.
+ * Called by the detached Windows Patch Kit after the Electron process exits.
+ * The actual validation, backup, atomic write and rollback code is shared with
+ * the main application through patch-system/core.ts.
+ */
+import { promises as fs } from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import {
+  applyPreparedPatch,
+  normalizePatchPath,
+  prepareForgePatch,
+  resolveForgeWorkspace,
+  rollbackPreparedPatch,
+  sha256Hex,
+} from '../apps/host/dist/patch-system/core.js';
+
+const MAX_FILES = 40;
+const MAX_TOTAL = 24 * 1024 * 1024;
+const encoder = new TextDecoder('utf-8', { fatal: true });
+const fail = message => { throw new Error(message); };
+
+async function readJson(file) {
+  try { return JSON.parse(await fs.readFile(file, 'utf8')); }
+  catch { fail(`Could not read transaction JSON: ${file}`); }
+}
+async function atomicJson(file, value) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await fs.writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { flag: 'wx', mode: 0o600 });
+    await fs.rename(temporary, file);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+function assertInside(parent, child, label) {
+  const relative = path.relative(parent, child);
+  if (!relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
+    fail(`${label} is outside its approved folder.`);
+  }
+}
+async function resolveTransaction(transactionDir, userData) {
+  const expectedRoot = await fs.realpath(path.join(userData, 'patch-kit', 'transactions'));
+  const actual = await fs.realpath(transactionDir);
+  assertInside(expectedRoot, actual, 'Patch transaction');
+  const manifest = await readJson(path.join(actual, 'transaction.json'));
+  if (manifest?.format !== 'forge-patch-transaction-v2' || !Array.isArray(manifest.files) || manifest.files.length < 1 || manifest.files.length > MAX_FILES) {
+    fail('Invalid FORGE Patch System 2.0 transaction manifest.');
+  }
+  if (typeof manifest.id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(manifest.id)) fail('Transaction ID is invalid.');
+  if (manifest.version !== 2 || !['prepared', 'applied-awaiting-approval'].includes(manifest.state)) fail('Transaction version or state is invalid.');
+  const workspace = await resolveForgeWorkspace(manifest.workspace);
+  return { transactionDir: actual, manifest, workspace };
+}
+async function readPayload(transactionDir, manifest) {
+  const entries = [];
+  const seen = new Set();
+  let total = 0;
+  for (const item of manifest.files) {
+    const relative = normalizePatchPath(item?.path);
+    const folded = relative.toLowerCase();
+    if (seen.has(folded)) fail(`Duplicate or colliding path in transaction: ${relative}`);
+    seen.add(folded);
+    if (!/^[0-9a-f]{64}$/i.test(item.beforeSha256) || !/^[0-9a-f]{64}$/i.test(item.sha256)) fail(`Invalid transaction hashes: ${relative}`);
+    const payload = path.resolve(transactionDir, 'payload', ...relative.split('/'));
+    assertInside(path.join(transactionDir, 'payload'), payload, 'Payload file');
+    let cursor = path.join(transactionDir, 'payload');
+    for (const part of relative.split('/')) {
+      cursor = path.join(cursor, part);
+      const stat = await fs.lstat(cursor).catch(() => null);
+      if (!stat || stat.isSymbolicLink()) fail(`Payload is missing or contains a link: ${relative}`);
+      if (cursor !== payload && !stat.isDirectory()) fail(`Invalid payload directory: ${relative}`);
+    }
+    const payloadStat = await fs.lstat(payload);
+    if (!payloadStat.isFile() || payloadStat.size > 8 * 1024 * 1024) fail(`Invalid or oversized payload file: ${relative}`);
+    const bytes = await fs.readFile(payload);
+    if (sha256Hex(bytes) !== item.sha256.toLowerCase()) fail(`Payload SHA-256 mismatch: ${relative}`);
+    total += bytes.length;
+    if (total > MAX_TOTAL) fail('Patch transaction exceeds the 24 MB total limit.');
+    let content;
+    try { content = encoder.decode(bytes); }
+    catch { fail(`Payload is not valid UTF-8 text: ${relative}`); }
+    entries.push({ path: relative, baseSha256: item.beforeSha256.toLowerCase(), content, summary: 'Verified staged patch payload' });
+  }
+  return entries;
+}
+async function apply(transactionDir, manifest, workspace, userData) {
+  if (manifest.state && manifest.state !== 'prepared') fail(`Transaction is not prepared (state: ${manifest.state}).`);
+  const files = await readPayload(transactionDir, manifest);
+  const prepared = await prepareForgePatch(workspace, {
+    format: 'forge-patch-v2',
+    description: typeof manifest.description === 'string' ? manifest.description : 'FORGE patch transaction',
+    files,
+  });
+  // The transaction ID is generated by the staging process and is the single
+  // ID shared by the manifest, backup journal, keep and rollback records.
+  prepared.review.id = manifest.id;
+  const result = await applyPreparedPatch(workspace, prepared, path.join(userData, 'patch-kit', 'backups'));
+  try { await atomicJson(path.join(transactionDir, 'result.json'), {
+    format: 'forge-patch-result-v2',
+    id: manifest.id,
+    workspace,
+    backup: result.backup,
+    appliedAt: result.appliedAt,
+    files: prepared.files.map(file => ({ path: file.path, beforeSha256: file.originalHash, afterSha256: file.newHash, mode: file.mode })),
+  }); } catch (error) {
+    await rollbackPreparedPatch(workspace, result.backup, prepared.files.map(file => ({ path: file.path, beforeSha256: file.originalHash, afterSha256: file.newHash, mode: file.mode })), manifest.id).catch(rollbackError => {
+      throw new Error(`Patch was applied, but its result record could not be saved: ${error instanceof Error ? error.message : String(error)}. Automatic rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}. Backup retained at ${result.backup}.`);
+    });
+    throw new Error(`Patch result record could not be saved. The applied changes were rolled back: ${error instanceof Error ? error.message : String(error)}.`);
+  }
+  manifest.state = 'applied-awaiting-approval';
+  manifest.appliedAt = result.appliedAt;
+  try { await atomicJson(path.join(transactionDir, 'transaction.json'), manifest); } catch (error) {
+    await rollbackPreparedPatch(workspace, result.backup, prepared.files.map(file => ({ path: file.path, beforeSha256: file.originalHash, afterSha256: file.newHash, mode: file.mode })), manifest.id).catch(rollbackError => {
+      throw new Error(`Patch was applied, but transaction state could not be saved: ${error instanceof Error ? error.message : String(error)}. Rollback failed: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}. Backup: ${result.backup}`);
+    });
+    throw new Error(`Patch transaction state could not be saved. Changes were rolled back: ${error instanceof Error ? error.message : String(error)}.`);
+  }
+  return { ok: true, files: result.changed.length, backup: result.backup, id: manifest.id };
+}
+async function validateCurrentFiles(workspace, result) {
+  for (const file of result.files) {
+    const relative = normalizePatchPath(file.path);
+    let cursor = workspace;
+    const parts = relative.split('/');
+    for (let index = 0; index < parts.length; index++) {
+      cursor = path.join(cursor, parts[index]);
+      const stat = await fs.lstat(cursor).catch(() => null);
+      if (!stat || stat.isSymbolicLink()) fail(`Workspace target is missing or linked: ${relative}`);
+      if (index < parts.length - 1 && !stat.isDirectory()) fail(`Workspace path is invalid: ${relative}`);
+      if (index === parts.length - 1 && !stat.isFile()) fail(`Workspace target is not a normal file: ${relative}`);
+    }
+    if (sha256Hex(await fs.readFile(cursor)) !== file.afterSha256) fail(`The source has changed since the patch was applied: ${relative}`);
+  }
+}
+async function keep(transactionDir, manifest, workspace, userData) {
+  const result = await readJson(path.join(transactionDir, 'result.json'));
+  if (result?.format !== 'forge-patch-result-v2' || result.id !== manifest.id || result.workspace !== workspace || !Array.isArray(result.files) || result.files.length !== manifest.files.length) fail('Patch result record is missing or invalid.');
+  await validateCurrentFiles(workspace, result);
+  const lastPatch = path.join(userData, 'manual-patcher', 'last-patch.json');
+  await atomicJson(lastPatch, {
+    format: 'forge-patch-rollback-v2',
+    id: manifest.id,
+    workspace,
+    backup: result.backup,
+    files: result.files,
+  });
+  const journalPath = path.join(result.backup, 'transaction.json');
+  const journal = await readJson(journalPath);
+  if (journal?.format !== 'forge-patch-transaction-v2' || journal.id !== manifest.id || journal.workspace !== workspace || journal.state !== 'applied-awaiting-approval') fail('Patch backup journal does not match the applied transaction.');
+  journal.state = 'kept';
+  journal.keptAt = new Date().toISOString();
+  await atomicJson(journalPath, journal);
+  manifest.state = 'kept';
+  manifest.keptAt = new Date().toISOString();
+  await atomicJson(path.join(transactionDir, 'transaction.json'), manifest);
+  await atomicJson(path.join(transactionDir, 'decision.json'), { decision: 'keep', at: new Date().toISOString() });
+  return { ok: true, kept: true, backup: result.backup };
+}
+async function rollback(transactionDir, manifest, workspace, userData) {
+  const result = await readJson(path.join(transactionDir, 'result.json'));
+  if (result?.format !== 'forge-patch-result-v2' || result.id !== manifest.id || result.workspace !== workspace || !Array.isArray(result.files) || result.files.length !== manifest.files.length) fail('Patch result record is missing or invalid.');
+  const journalPath = path.join(result.backup, 'transaction.json');
+  const journal = await readJson(journalPath);
+  if (journal?.format !== 'forge-patch-transaction-v2' || journal.id !== manifest.id || journal.workspace !== workspace || journal.state !== 'applied-awaiting-approval' && journal.state !== 'kept') fail('Patch backup journal does not match a rollback-eligible transaction.');
+  const restored = await rollbackPreparedPatch(workspace, result.backup, result.files, manifest.id);
+  const lastPatch = path.join(userData, 'manual-patcher', 'last-patch.json');
+  const previous = await readJson(lastPatch).catch(() => null);
+  if (previous?.id === manifest.id) await fs.rm(lastPatch, { force: true });
+  manifest.state = 'rolled-back';
+  manifest.rolledBackAt = new Date().toISOString();
+  await atomicJson(path.join(transactionDir, 'transaction.json'), manifest);
+  await atomicJson(path.join(transactionDir, 'decision.json'), { decision: 'rollback', at: new Date().toISOString() });
+  return { ok: true, restored };
+}
+
+async function main() {
+  const [mode, transactionArg, userDataArg] = process.argv.slice(2);
+  if (!['apply', 'keep', 'rollback'].includes(mode) || !transactionArg || !userDataArg) fail('Usage: forge-patch-runner.mjs <apply|keep|rollback> <transactionDir> <userData>');
+  const userData = await fs.realpath(userDataArg);
+  const { transactionDir, manifest, workspace } = await resolveTransaction(transactionArg, userData);
+  if (mode === 'apply' && manifest.state !== 'prepared') fail('Only a prepared transaction can be applied.');
+  if (mode !== 'apply' && manifest.state !== 'applied-awaiting-approval') fail('The transaction is not awaiting a keep or rollback decision.');
+  let result;
+  if (mode === 'apply') result = await apply(transactionDir, manifest, workspace, userData);
+  else if (mode === 'keep') result = await keep(transactionDir, manifest, workspace, userData);
+  else result = await rollback(transactionDir, manifest, workspace, userData);
+  process.stdout.write(`${JSON.stringify(result)}\n`);
+}
+
+main().catch(error => {
+  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  process.exitCode = 1;
+});
